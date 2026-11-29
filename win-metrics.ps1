@@ -23,8 +23,12 @@ param(
     [int]$IntervalSec = 5,
     # 只采一次就退出（调试用）
     [switch]$Once,
-    # 只做诊断：探测 Mac、跑一次采集、报告每项结果，不循环
-    [switch]$Check
+    # 只做诊断：探测 Mac、跑一次采集、报告每项采集结果，不循环
+    [switch]$Check,
+    # 允许脚本自己从 Mac 拉新版覆盖自己（默认关闭）。见 Update-Self 的说明。
+    [switch]$AutoUpdate,
+    # 自更新检查间隔（分钟）
+    [int]$UpdateCheckMinutes = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -318,6 +322,116 @@ function Get-NicRate {
     return @{ downKBs = [math]::Round($d / $dt / 1KB, 1); upKBs = [math]::Round($u / $dt / 1KB, 1) }
 }
 
+function Test-ScriptText {
+    # 判断一段文本能不能当采集脚本用。返回 @{ ok; reason }。
+    #
+    # 这是自更新的唯一闸门 —— 过了它文件就会覆盖正在用的脚本，所以宁可严：
+    #   · 必须是完整的脚本（有 param 块和主循环），不是半截下载或错误页
+    #   · 必须能被 PowerShell 解析器无错解析
+    #   · 关键函数必须都在（少一个循环就会在中途抛异常，采集彻底停摆）
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @{ ok = $false; reason = '内容为空' } }
+    if ($Text.Length -lt 2000) { return @{ ok = $false; reason = "内容太短（$($Text.Length) 字符）" } }
+    if ($Text -notmatch '(?m)^\s*param\s*\(') { return @{ ok = $false; reason = '没有 param 块' } }
+    if ($Text -notmatch '(?m)^while \(\$true\)') { return @{ ok = $false; reason = '没有主循环' } }
+    foreach ($fn in @('Get-CpuUsagePercent', 'Get-MemInfo', 'Get-NicCounters', 'Get-NicRate', 'Resolve-MacEndpoint')) {
+        if ($Text -notmatch ('(?m)^function\s+' + [regex]::Escape($fn) + '\b')) {
+            return @{ ok = $false; reason = "缺少函数 $fn" }
+        }
+    }
+    $tokens = $null; $errors = $null
+    try {
+        [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors) | Out-Null
+    } catch {
+        return @{ ok = $false; reason = "解析器异常: $($_.Exception.Message)" }
+    }
+    if ($errors -and $errors.Count -gt 0) {
+        return @{ ok = $false; reason = ("语法错误 " + $errors.Count + " 处，首处: " + $errors[0].Message) }
+    }
+    return @{ ok = $true; reason = '' }
+}
+
+function Install-ScriptText {
+    # 把校验过的脚本文本装到 $Target，覆盖旧文件。返回 @{ ok; reason }。
+    #
+    # 不能直接 Set-Content 覆盖：目标可能正被另一个 pwsh 进程读着（常驻采集），
+    # 直接写会撞文件锁、或写出半截文件。做法是写到同目录临时文件再改名 ——
+    # 同卷改名是原子的，读者要么看到旧文件要么看到新文件，不会看到半截。
+    # 旧文件先留一份 .bak，新版有问题时能回滚。
+    param([string]$Text, [string]$Target)
+    if ([string]::IsNullOrWhiteSpace($Target)) { return @{ ok = $false; reason = '没有目标路径' } }
+    $dir = Split-Path $Target -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { return @{ ok = $false; reason = "目录不存在: $dir" } }
+    $tmp = Join-Path $dir ('.' + [System.IO.Path]::GetFileName($Target) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        # UTF-8 不带 BOM：带 BOM 的文件被 -File 以非 UTF-8 代码页读取时首行会乱
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmp, $Text, $enc)
+        $bak = $Target + '.bak'
+        if (Test-Path -LiteralPath $Target) {
+            Copy-Item -LiteralPath $Target -Destination $bak -Force
+        }
+        Move-Item -LiteralPath $tmp -Destination $Target -Force
+        return @{ ok = $true; reason = '' }
+    } catch {
+        return @{ ok = $false; reason = $_.Exception.Message }
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Update-Self {
+    # 从 Mac 拉新版采集脚本覆盖自己。返回 @{ ok; updated; reason }。
+    #
+    # ⚠️ 这是个后门：Mac 面板服务下发的任何内容都会在这台 Windows 上执行。
+    #    所以默认关闭（要 -AutoUpdate 才开），且面板的 /win/ 是白名单、
+    #    只下发仓库里那两个脚本。局域网里能冒充 Mac 的人 = 能在这台机器跑脚本的人。
+    #
+    # 约束：
+    #   · PowerShell 启动时已把脚本读进内存 —— 覆盖文件不影响当前进程，
+    #     新代码要等进程下次启动才生效。本函数只换文件，不重启自己。
+    #   · 内容与本地逐字节相同就不动（避免每轮都写盘）。
+    #   · 校验不过就保留旧文件继续跑：宁可跑旧版，也不能让采集停摆。
+    param([string]$Endpoint, [string]$SelfPath)
+    $none = @{ ok = $true; updated = $false; reason = '' }
+    if ([string]::IsNullOrWhiteSpace($SelfPath)) { return @{ ok = $false; updated = $false; reason = '不知道自己的路径' } }
+    if (-not (Test-Path -LiteralPath $SelfPath)) { return @{ ok = $false; updated = $false; reason = "自己不存在: $SelfPath" } }
+
+    # 推送端点 .../api/push/win → 下载端点 .../win/win-metrics.ps1（同一台 Mac、同一端口）
+    $base = $Endpoint -replace '/api/push/win/?$', ''
+    $url = "$base/win/win-metrics.ps1"
+    $text = ''
+    try {
+        $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 15
+        if ($resp.StatusCode -ne 200) { return @{ ok = $false; updated = $false; reason = "HTTP $($resp.StatusCode)" } }
+        $text = [string]$resp.Content
+    } catch {
+        return @{ ok = $false; updated = $false; reason = "下载失败: $($_.Exception.Message)" }
+    }
+
+    # 逐字节比较（按 UTF-8 字节算哈希），相同就不动
+    try {
+        $localBytes = [System.IO.File]::ReadAllBytes($SelfPath)
+        $newBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $localHash = [System.BitConverter]::ToString($sha.ComputeHash($localBytes))
+        $newHash = [System.BitConverter]::ToString($sha.ComputeHash($newBytes))
+        $sha.Dispose()
+        if ($localHash -eq $newHash) { return @{ ok = $true; updated = $false; reason = '已是最新' } }
+    } catch {
+        return @{ ok = $false; updated = $false; reason = "读取本地失败: $($_.Exception.Message)" }
+    }
+
+    $check = Test-ScriptText -Text $text
+    if (-not $check.ok) {
+        # 下发的内容不能用 —— 绝不覆盖。这是「下载到半截 / 错误页 / 被改坏」时唯一的安全网。
+        return @{ ok = $false; updated = $false; reason = "新版未通过校验，保留旧版: $($check.reason)" }
+    }
+    $inst = Install-ScriptText -Text $text -Target $SelfPath
+    if (-not $inst.ok) { return @{ ok = $false; updated = $false; reason = "替换失败，保留旧版: $($inst.reason)" } }
+    return @{ ok = $true; updated = $true; reason = '已替换，下次启动生效' }
+}
+
 # ── 主循环 ──────────────────────────────────────────────────────────────────
 
 $prevBytes = $null
@@ -343,6 +457,17 @@ if (-not $mac) {
 }
 $endpoint = $mac.endpoint
 Write-Host "win-metrics: 推送到 $endpoint（每 ${IntervalSec}s，Ctrl+C 退出）"
+
+# 自更新：默认关。开了也只影响「下次启动」—— 当前进程已把脚本读进内存。
+$selfPath = $PSCommandPath
+if ($AutoUpdate -and -not $Once -and -not $Check) {
+    if ($selfPath) {
+        Write-Host "win-metrics: 自更新已开启（每 ${UpdateCheckMinutes} 分钟检查一次；新版在下次启动时生效）"
+    } else {
+        Write-Host "win-metrics: 自更新已开启但拿不到自身路径，不会更新（要用 -File 方式运行）"
+    }
+}
+$nextUpdateAt = (Get-Date).AddMinutes($UpdateCheckMinutes)   # 先稳定跑一阵再检查，别一启动就折腾
 
 if ($Check) {
     # 诊断模式：把每项采集结果和推送结果都打出来，方便贴回来定位
@@ -481,6 +606,27 @@ while ($true) {
     }
 
     if ($Once) { break }
+
+    # 自更新检查（到点才做）。任何失败都只记一行、不影响采集 ——
+    # 更新是锦上添花，不能因为它把上报搞断。
+    if ($AutoUpdate -and $selfPath -and (Get-Date) -ge $nextUpdateAt) {
+        $nextUpdateAt = (Get-Date).AddMinutes($UpdateCheckMinutes)
+        try {
+            $u = Update-Self -Endpoint $endpoint -SelfPath $selfPath
+            if ($u.updated) {
+                # 换完文件要让当前进程退出，新版才能接管。但计划任务只在
+                # 「任务失败」时重启（官方文档：restarts the task if the task fails），
+                # exit 0 属于正常完成、不会被拉起 —— 所以必须以非零码退出，
+                # 让计划任务按 RestartCount 把我们重新拉起，跑的就是新版。
+                Write-Host "win-metrics: $($u.reason)（旧版留在 $selfPath.bak）；退出以换新版（计划任务会在 1 分钟内拉起）"
+                exit 7
+            } elseif (-not $u.ok) {
+                Write-Host "win-metrics: 自更新跳过 —— $($u.reason)"
+            }
+        } catch {
+            Write-Host "win-metrics: 自更新异常 $($_.Exception.Message)"
+        }
+    }
 
     Start-Sleep -Seconds $IntervalSec
 }

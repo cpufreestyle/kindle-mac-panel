@@ -64,13 +64,15 @@ function New-ScheduledTaskPrincipal { param($UserId, $RunLevel)
     [pscustomobject]@{ UserId = $UserId; RunLevel = $RunLevel } }
 function New-ScheduledTaskSettingsSet { param($ExecutionTimeLimit,
     [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries,
-    [switch]$StartWhenAvailable)
-    [pscustomobject]@{ ExecutionTimeLimit = $ExecutionTimeLimit } }
+    [switch]$StartWhenAvailable, [int]$RestartCount, $RestartInterval)
+    [pscustomobject]@{ ExecutionTimeLimit = $ExecutionTimeLimit;
+        RestartCount = $RestartCount; RestartInterval = $RestartInterval } }
 function Register-ScheduledTask { param($TaskName, $Action, $Trigger, $Principal,
     $Settings, $Description, [switch]$Force)
     $global:REGISTERED = [pscustomobject]@{ TaskName = $TaskName; Action = $Action;
         Trigger = $Trigger; Principal = $Principal; Settings = $Settings }
     [pscustomobject]@{ TaskName = $TaskName } }
+function Stop-ScheduledTask { param($TaskName) }
 function Unregister-ScheduledTask { param($TaskName, $Confirm) }
 function Start-ScheduledTask { param($TaskName) }
 function Get-ScheduledTaskInfo { param($TaskName) }
@@ -150,6 +152,12 @@ if ($global:REGISTERED) {
     Assert ($null -ne $r.Settings.ExecutionTimeLimit -and
         $r.Settings.ExecutionTimeLimit.TotalSeconds -eq 0) `
         "ExecutionTimeLimit=0（常驻脚本不能被默认时长掐掉）"
+    # 自更新换文件后靠「失败退出 → 计划任务重启」换新版，这两个参数缺一不可：
+    # 没有 RestartCount，exit 7 之后没人拉起，采集就永久停了（官方语义：只在任务失败时重启）
+    Assert ($r.Settings.RestartCount -ge 1) "RestartCount=$($r.Settings.RestartCount)（失败后自动拉起）"
+    Assert ($null -ne $r.Settings.RestartInterval -and
+        $r.Settings.RestartInterval.TotalMinutes -ge 1) `
+        "RestartInterval=$($r.Settings.RestartInterval)（≥1 分钟，schema 下限）"
     Assert ($r.Action.Argument -match '-File\s+"?[^"]*win-metrics\.ps1') `
         "任务参数含 -File win-metrics.ps1"
     Assert ($r.Action.Argument -match '-ExecutionPolicy Bypass') `

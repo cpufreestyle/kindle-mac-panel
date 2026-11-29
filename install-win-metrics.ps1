@@ -27,13 +27,54 @@ param(
     # 显式指定 Mac IP（留空 = 自动发现）
     [string]$MacIp = '',
     # Mac 上面板端口
-    [int]$Port = 18866
+    [int]$Port = 18866,
+    # 开启采集脚本自更新（默认关闭）。开了之后脚本会定期从 Mac 拉新版覆盖自己 ——
+    # 等于允许面板服务往这台机器下发可执行内容，只在你信任该 Mac 时开。
+    [switch]$AutoUpdate,
+    # 自更新检查间隔（分钟）
+    [int]$UpdateCheckMinutes = 10
 )
 
 $ErrorActionPreference = 'Stop'
 $src = Join-Path $PSScriptRoot 'win-metrics.ps1'
 
 function Say($msg, $color = 'Gray') { Write-Host $msg -ForegroundColor $color }
+
+# 校验一段文本是不是可用的采集脚本。下载来源是「局域网里应答 /lan.txt 的机器」，
+# 应答不需要认证，所以不能因为「它应答了」就信任 —— 只认内容对不对。
+function Test-CollectorText([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return "内容为空" }
+    if ($Text.Length -lt 2000) { return "内容太短（$($Text.Length) 字符）" }
+    if ($Text -notmatch '(?m)^\s*param\s*\(') { return "没有 param 块（可能是错误页）" }
+    if ($Text -notmatch '(?m)^while \(\$true\)') { return "没有主循环" }
+    foreach ($fn in @('Get-CpuUsagePercent', 'Get-MemInfo', 'Get-NicCounters', 'Get-NicRate', 'Resolve-MacEndpoint')) {
+        if ($Text -notmatch ('(?m)^function\s+' + [regex]::Escape($fn) + '\b')) { return "缺少函数 $fn" }
+    }
+    $t = $null; $e = $null
+    try {
+        [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$t, [ref]$e) | Out-Null
+    } catch { return "解析器异常: $($_.Exception.Message)" }
+    if ($e -and $e.Count -gt 0) { return "语法错误 $($e.Count) 处，首处: $($e[0].Message)" }
+    return $null   # null = 通过
+}
+
+# 下载到临时文件 → 校验 → 通过才落到 $dest。返回 $null 表示成功，否则返回失败原因。
+# 不通过时 $dest 不会被创建，之前装好的版本不受影响。
+function Get-VerifiedScript([string]$Url, [string]$Dest) {
+    $tmp = "$Dest.download-$([guid]::NewGuid().ToString('N'))"
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -TimeoutSec 20
+        $text = [System.IO.File]::ReadAllText($tmp)
+        $bad = Test-CollectorText $text
+        if ($bad) { return $bad }
+        Move-Item -LiteralPath $tmp -Destination $Dest -Force
+        return $null
+    } catch {
+        return $_.Exception.Message
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 Say "==== win-metrics 安装器 ====" 'Cyan'
 
@@ -87,15 +128,17 @@ if (-not (Test-Path $src)) {
                 -UseBasicParsing -TimeoutSec 3
             if ($probe.StatusCode -ne 200 -or -not $probe.Content) { continue }
         } catch { continue }
-        try {
-            Invoke-WebRequest -Uri "http://${c}:${Port}/win/win-metrics.ps1" `
-                -OutFile $src -UseBasicParsing -TimeoutSec 8
+        # 探活通过 ≠ 内容可信：/lan.txt 不需要认证，同网段任何设备都能应答。
+        # 所以下载后必须校验内容，不通过就当这台不是 Mac，接着试下一个候选。
+        $bad = Get-VerifiedScript -Url "http://${c}:${Port}/win/win-metrics.ps1" -Dest $src
+        if (-not $bad) {
             Say "✓ 已从 Mac 下载采集脚本: $c (Mac IP $($probe.Content.Trim()))" 'Green'
             $MacIp = $probe.Content.Trim()   # 顺手把真实 IP 记下来，后面传给采集脚本
             break
-        } catch { }
+        }
+        Say "  $c 应答了 /lan.txt，但下发的内容不是可用的采集脚本（$bad）—— 跳过" 'Yellow'
     }
-    # 候选全失效：扫同网段，谁返回 /lan.txt 谁就是 Mac
+    # 候选全失效：扫同网段，找返回 /lan.txt 且下发内容校验通过的
     if (-not (Test-Path $src)) {
         Say "候选地址都没命中，扫同网段…" 'Yellow'
         try {
@@ -127,12 +170,14 @@ if (-not (Test-Path $src)) {
                                 $r = $tasks[$ip].GetAwaiter().GetResult()
                                 if ($r -and $r.Trim()) {
                                     $tried += $ip
-                                    try {
-                                        Invoke-WebRequest -Uri "http://${ip}:${Port}/win/win-metrics.ps1" `
-                                            -OutFile $src -UseBasicParsing -TimeoutSec 8
+                                    # 同样必须校验内容：应答 /lan.txt 不代表它下发的脚本是好的
+                                    $bad = Get-VerifiedScript -Url "http://${ip}:${Port}/win/win-metrics.ps1" -Dest $src
+                                    if (-not $bad) {
                                         $MacIp = ($r -split "`n")[0].Trim()
                                         Say "✓ 扫网命中 Mac: $ip (Mac IP $MacIp)" 'Green'
-                                    } catch { }
+                                    } else {
+                                        Say "  $ip 应答了 /lan.txt 但内容不可用（$bad）—— 跳过" 'Yellow'
+                                    }
                                 }
                             } catch { }
                         }
@@ -146,15 +191,13 @@ if (-not (Test-Path $src)) {
 
     if (-not (Test-Path $src)) {
         Say "从 Mac 下载失败（试过: $($tried -join ', ')），改试 GitHub raw…" 'Yellow'
-        try {
-            Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/cpufreestyle/kindle-mac-panel/main/win-metrics.ps1' `
-                -OutFile $src -UseBasicParsing -TimeoutSec 30
-            Say "✓ 已下载: $src"
-        } catch {
-            Say "✗ 下载失败: $($_.Exception.Message)" 'Red'
+        $bad = Get-VerifiedScript -Url 'https://raw.githubusercontent.com/cpufreestyle/kindle-mac-panel/main/win-metrics.ps1' -Dest $src
+        if ($bad) {
+            Say "✗ 下载失败或内容不可用: $bad" 'Red'
             Say "  把 win-metrics.ps1 手动放到本脚本同目录即可" 'Yellow'
             exit 1
         }
+        Say "✓ 已下载: $src"
     }
 }
 $dst = $null
@@ -180,19 +223,30 @@ try {
 $arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dst`""
 if ($MacIp) { $arg += " -MacIp $MacIp" }
 $arg += " -IntervalSec $IntervalSec"
+if ($AutoUpdate) { $arg += " -AutoUpdate -UpdateCheckMinutes $UpdateCheckMinutes" }
 
 try {
+    # 先停掉在跑的实例再注销：自更新只换文件，当前进程仍在跑旧代码，
+    # 重装任务正是让新版生效的时机。不停的话旧进程会成为无人管理的孤儿
+    # （任务被注销后它还在跑，新任务又起一个 → 两个进程同时上报）。
+    try {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    } catch { }
+    Start-Sleep -Seconds 1
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     $action = New-ScheduledTaskAction -Execute $pwshPath -Argument $arg
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
     # ExecutionTimeLimit=0 → 允许长跑（脚本是常驻循环）
+    # RestartCount/RestartInterval → 任务失败（含自更新换文件后的主动退出）后由
+    #   计划任务拉起，跑的就是新版。Count 在 schema 里是 unsignedByte，上限 255。
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+        -RestartCount 255 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings `
         -Description '推送 Windows 指标到 Mac 运维值班台' -Force | Out-Null
-    Say "✓ 计划任务已注册: $TaskName（SYSTEM 账号，开机自启）"
+    Say "✓ 计划任务已注册: $TaskName（SYSTEM 账号，开机自启，退出后 1 分钟自动拉起）"
 } catch {
     Say "✗ 注册计划任务失败: $($_.Exception.Message)" 'Red'
     Say "  请确认是用「管理员」PowerShell 运行的。" 'Yellow'

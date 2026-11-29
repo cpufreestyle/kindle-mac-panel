@@ -31,8 +31,8 @@ NUC9 上已有 Jellyfin(8096) 和 dvpack(8899)，用 **PowerShell 7**（`pwsh`�
 
 ### 最快路径：一行命令
 
-> **仓库是 private**，`git clone https://github.com/...` 在 NUC9 上会失败（没凭据）。
-> 所以走 **Mac 提供文件下载** —— NUC9 到 Mac 的 18866 本来就通（采集要用它）。
+> **仓库 2026-11-29 起已公开**，`git clone https://github.com/cpufreestyle/kindle-mac-panel` 现在直接能成，不再需要凭据。
+> 这里仍推荐走 **Mac 提供文件下载** —— NUC9 到 Mac 的 18866 本来就通（采集要用它），同网段路径更短，也不必在 NUC9 上配 git。
 
 在 NUC9 的**管理员** PowerShell 里粘贴这一行：
 

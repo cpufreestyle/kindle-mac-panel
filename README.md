@@ -94,16 +94,18 @@ python3 check.py
 
 - Kindle 已在 Wi-Fi `506 2.4` 上，地址 `192.168.1.169`；Mac en0 当前
   `192.168.1.136`。设备侧已实测可 `curl http://192.168.1.136:18866/panel.html`。
-- `fetchloop.sh` v12：USB 在线时优先 USB；无线时按候选列表依次探测
-  `192.168.15.201 / 192.168.1.136 / 192.168.1.191 / 192.168.1.112 / 192.168.1.224`
-  以及上次缓存，取第一个能返回 `/lan.txt` 的主机，把 Mac 当前 LAN IP 写回
+- `fetchloop.sh` v13：USB 在线时优先 USB；发现顺序为
+  **USB 固定 IP → 缓存 → mDNS 主机名 → 常见候选 → 同网段扫网**，
+  取第一个能返回 `/lan.txt` 的主机，把 Mac 当前 LAN IP 写回
   `/mnt/us/usbnet/mac-ip.txt`；拔掉 USB 后自动改用 Wi-Fi。
 - v12 修的坑：v11 只探测写死的 `192.168.15.201`。Mac 的 en0 由 DHCP 分配，
   换网/续租后地址会变（实测 `192.168.1.224` → `192.168.1.112`），此时 v11
   的探针全部落空，面板停更（设备 fetchlog 刷 `all-ip-fail`）。
   多网段候选 + 缓存回写后，换网仍能自愈。
-- Kindle 不支持 `.local` 或路由器主机名解析（`dvpack.local` / `dvpack` 均失败），
-  所以无线依赖缓存 IP。Mac 的 DHCP 地址变化时，最稳的是在路由器给 Mac 做静态租约。
+- 实测这台 Kindle 的 busybox 解析不了 `.local`（`dvpack.local` / `dvpack` 均失败），
+  所以 v13 把扫本机所在 /24 作为最后兜底（32 路并发、每 3 轮才扫一次）：
+  Mac 漂到任意 DHCP 地址都能重新命中，实测 `.104` 约 4 秒。
+  仍然建议在路由器给 Mac 做 DHCP 静态租约，省掉扫网这一步。
 - Wi-Fi 下耗电和延迟都高于 USB；长期常显仍建议插 USB。
 
 ## 面板显示（2026-11-16）
@@ -134,7 +136,8 @@ SMB(445) 要认证、WinRM(5985) 没开，Mac 侧都拉不动；反向推送只�
 出站访问 Mac 的 18866（已实测可达）。
 
 - 30s 收不到数据 → 面板显示「WIN · 离线」；从未收到过 → 面板不显示该卡。
-- 采集脚本：`win-metrics.ps1`（PowerShell 7）
+- 采集脚本：`win-metrics.ps1`（PowerShell 7）；Mac IP 漂移时按
+  **缓存 → mDNS（`dvpack.local` / `macpanel.local`）→ 常见候选 → 同网段扫网** 自动收敛
 - 部署手册（拷脚本、装计划任务、防火墙、排障）：**`docs/WINDOWS-INTEGRATION.md`**
 
 ## 常用命令

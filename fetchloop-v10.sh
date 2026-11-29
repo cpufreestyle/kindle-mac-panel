@@ -1,12 +1,43 @@
 #!/bin/sh
-# fetchloop v12（v11 + 多网段自发现）：Mac 的 en0 IP 随网络切换（192.168.1.x / 192.168.15.x），
-# 写死单个 LAN 探针会在换网后失联，改为依次探测多个候选地址并回写缓存。
+# fetchloop v13：Mac 的 en0 IP 由 DHCP 分配、会漂移（192.168.1.x / 192.168.15.x）。
+# 发现顺序：USB 固定 IP → mDNS 主机名 → 缓存 → 常见候选 → 同网段扫网。
+# 命中后回写缓存，下次优先直连。
 # 双目录同步：mesquite 有两条加载路径（app 目录 / documents 目录），
 # KUAL/框架重启可能走 documents——不同步会显示 Nov 1 的 v1 古董页（2026-11-14 实测）
 D=/var/local/mesquite/com.kindle.macpanel
 DOC=/mnt/us/documents/macpanel
 P=/mnt/us/usbnet/panel.html
 N=0
+SWEEPS=0
+
+# 本机在指定网卡上的 IPv4（busybox ifconfig 两种输出格式都兼容）
+my_ip() {
+  for IF in "$@"; do
+    IP=$(ifconfig "$IF" 2>/dev/null | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+\.[0-9]\+' | head -1)
+    [ -n "$IP" ] && { echo "$IP"; return 0; }
+  done
+  return 1
+}
+
+# 扫本机所在 /24：32 个一批并发，命中即返回，命中行是 "IP<TAB>lan"
+sweep24() {
+  NET=$1
+  HIT=/tmp/sweep.hit
+  : > $HIT
+  i=1
+  while [ $i -le 254 ]; do
+    (
+      R=$(curl -s --max-time 1 "http://$NET.$i:18866/lan.txt")
+      echo "$R" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' \
+        && echo "$NET.$i $R" >> $HIT
+    ) &
+    if [ $((i % 32)) -eq 0 ]; then wait; [ -s $HIT ] && break; fi
+    i=$((i+1))
+  done
+  wait
+  head -1 $HIT
+}
+
 while true; do
   B=$(cat /sys/class/power_supply/bd71827_bat/capacity 2>/dev/null | head -1)
   T=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -rn | head -1)
@@ -15,7 +46,8 @@ while true; do
   CS=$(cat /sys/class/power_supply/bd71827_ac/online 2>/dev/null | head -1)
   K="k=${B:-na};${T:-na};${MU:-na};${DU:-na};${CS:-0}"
   CACHE=/mnt/us/usbnet/mac-ip.txt
-  PROBES="192.168.15.201 192.168.1.136 192.168.1.191 192.168.1.112 192.168.1.224 $(cat $CACHE 2>/dev/null)"
+  # USB 插入时 Mac 端 usb0 固定 192.168.15.201，零漂移，优先直连
+  PROBES="192.168.15.201 $(cat $CACHE 2>/dev/null) dvpack.local macpanel.local 192.168.1.136 192.168.1.191 192.168.1.112 192.168.1.224"
   LAN=""
   for PB in $PROBES; do
     R=$(curl -s --max-time 1 "http://$PB:18866/lan.txt")
@@ -25,6 +57,21 @@ while true; do
       break
     fi
   done
+  # 全部失效：扫本机所在 /24（32 并发，约 1–3 秒）。
+  # 每 3 轮才扫一次，避免 Mac 真的离线时每 8 秒打满一次全网段。
+  if [ -z "$LAN" ] && [ $((SWEEPS % 3)) -eq 0 ]; then
+    MYIP=$(my_ip usb0 wlan0 eth0)
+    if [ -n "$MYIP" ]; then
+      NET=$(echo "$MYIP" | cut -d. -f1-3)
+      HITLINE=$(sweep24 "$NET")
+      if [ -n "$HITLINE" ]; then
+        LAN=$(echo "$HITLINE" | awk '{print $NF}')
+        echo "$LAN" > $CACHE
+        echo "$(date +%m-%d\ %H:%M) sweep-hit $HITLINE" >> /mnt/us/usbnet/fetchlog
+      fi
+    fi
+  fi
+  SWEEPS=$((SWEEPS+1))
   [ -z "$LAN" ] && LAN=$(cat $CACHE 2>/dev/null)
   if ifconfig usb0 2>/dev/null | grep -q "RUNNING"; then
     TARGETS="192.168.15.201 $LAN 192.168.1.136 192.168.1.191 192.168.1.112"

@@ -29,8 +29,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Mac 候选地址（Mac 的 en0 IP 随网络在 192.168.1.x / 192.168.15.x 之间切换，
-# 写死单个 IP 会在换网后失联 —— 与 kindle-panel/fetchloop-v10.sh 同样的坑）
+# Mac 发现顺序：显式 -MacIp → 缓存 → mDNS 主机名 → 常见候选 IP → 同网段扫网。
+# Mac 的 en0 IP 由 DHCP 分配，会漂移；写死 IP 必失联，所以兜底必须能自己扫。
+$MacHostnames = @('dvpack.local', 'macpanel.local')
 $MacCandidates = @(
     '192.168.1.112', '192.168.15.201', '192.168.1.136', '192.168.1.191',
     '192.168.1.224', '192.168.15.244'
@@ -62,8 +63,68 @@ function Load-NicState {
     } catch { return $null }
 }
 
+function Get-LocalSubnetPrefixes {
+    # 本机所有局域网 IPv4 的 /24 前缀（跳过回环 / APIPA / VPN 段）
+    $prefixes = New-Object System.Collections.Generic.List[string]
+    try {
+        [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object {
+            if ($_.OperationalStatus -ne 'Up') { return }
+            $_.GetIPProperties().UnicastAddresses | ForEach-Object {
+                if ($_.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return }
+                $ip = $_.Address.IPAddressToString
+                if ($ip -match '^(127\.|169\.254\.|198\.18\.|198\.19\.|0\.)') { return }
+                $p = ($ip -split '\.')[0..2] -join '.'
+                if (-not $prefixes.Contains($p)) { $prefixes.Add($p) }
+            }
+        }
+    } catch { }
+    return $prefixes
+}
+
+function Find-MacBySweep {
+    # 同 /24 并发扫网：谁返回 /lan.txt 谁就是 Mac。分批 64 个，避免句柄爆掉。
+    $prefixes = Get-LocalSubnetPrefixes
+    if (-not $prefixes -or $prefixes.Count -eq 0) { return $null }
+    $ips = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $prefixes) {
+        for ($i = 1; $i -le 254; $i++) { $ips.Add("$p.$i") }
+    }
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromMilliseconds(900)
+    try {
+        for ($start = 0; $start -lt $ips.Count; $start += 64) {
+            $end = [Math]::Min($start + 63, $ips.Count - 1)
+            $tasks = @{}
+            for ($k = $start; $k -le $end; $k++) {
+                $ip = $ips[$k]
+                try { $tasks[$ip] = $client.GetStringAsync("http://${ip}:${Port}/lan.txt") } catch { }
+            }
+            foreach ($ip in $tasks.Keys) {
+                try {
+                    $r = $tasks[$ip].GetAwaiter().GetResult()
+                    if ($r -and $r.Trim()) { return $ip }
+                } catch { }
+            }
+        }
+    } finally {
+        $client.Dispose()
+    }
+    return $null
+}
+
+function Save-MacIpCache {
+    param([string]$Ip)
+    try {
+        $dir = Split-Path $CacheFile -Parent
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Set-Content -Path $CacheFile -Value $Ip
+    } catch { }
+}
+
 function Resolve-MacEndpoint {
-    # 返回可达的 endpoint；探测顺序：显式 -MacIp → 缓存 → 候选列表
+    # 返回可达的 endpoint；顺序：显式 -MacIp → 缓存 → mDNS 主机名
+    # → 常见候选 IP → 同网段扫网（最后手段，约 1–4 秒）
     $cands = @()
     if ($MacIp) { $cands += $MacIp }
     try {
@@ -72,6 +133,7 @@ function Resolve-MacEndpoint {
             if ($cached) { $cands += $cached.Trim() }
         }
     } catch { }
+    $cands += $MacHostnames
     $cands += $MacCandidates
 
     $seen = @{}
@@ -83,14 +145,23 @@ function Resolve-MacEndpoint {
             # 用 /lan.txt 探活（Mac 侧必定返回本机 IP）
             $r = Invoke-WebRequest -Uri "http://${c}:${Port}/lan.txt" -TimeoutSec 2 -UseBasicParsing
             if ($r.StatusCode -eq 200 -and $r.Content) {
-                try {
-                    $dir = Split-Path $CacheFile -Parent
-                    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-                    Set-Content -Path $CacheFile -Value $c
-                } catch { }
+                # 命中主机名时改用 /lan.txt 返回的真实 IP，后续推送不再依赖 mDNS
+                $real = (($r.Content -split "`n")[0]).Trim()
+                if ($real -match '^\d+\.\d+\.\d+\.\d+$') {
+                    $c = $real
+                    $ep = "http://${c}:${Port}/api/push/win"
+                }
+                Save-MacIpCache $c
                 return @{ endpoint = $ep; ip = $c }
             }
         } catch { }
+    }
+
+    # 全部失效：扫同网段，Mac 漂到任意 DHCP 地址都能重新收敛
+    $hit = Find-MacBySweep
+    if ($hit) {
+        Save-MacIpCache $hit
+        return @{ endpoint = "http://${hit}:${Port}/api/push/win"; ip = $hit }
     }
     return $null
 }
@@ -173,6 +244,80 @@ function Get-UptimeSeconds {
     } catch { return $null }
 }
 
+function Get-NicCounters {
+    # 返回 @(counters, diag)。counters = @{ 网卡名 = @{ recv=累计字节; sent=累计字节 } }
+    # diag = 排障用的原始现场（物理网卡名、perf 实例名、匹配结果）。
+    #
+    # 现场必须原样带出来：2026-11-29 排查「网速恒为 0.0」时，Mac 上没有任何手段
+    # 知道 NUC9 上这两个名字到底长什么样、匹配上了没有 —— 不带现场就只能靠猜。
+    $diag = [ordered]@{
+        physical = @(); perf = @(); matched = @(); namesDiffer = $false
+    }
+    $counters = @{}
+    try {
+        $adapters = @(Get-CimInstance Win32_NetworkAdapter -Filter 'PhysicalAdapter=True AND NetEnabled=True' -ErrorAction Stop)
+        $diag.physical = @($adapters | ForEach-Object { "$($_.NetConnectionID)|$($_.Name)|$($_.GUID)" })
+        if ($adapters.Count -eq 0) { return @($counters, $diag) }
+
+        $byConnId = @{}
+        foreach ($a in $adapters) { $byConnId[$a.NetConnectionID] = $a }
+        $names = @($adapters | ForEach-Object { $_.NetConnectionID })
+
+        $perf = @(Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface -ErrorAction Stop)
+        $diag.perf = @($perf | ForEach-Object { "$($_.Name)|$($_.BytesReceivedPersec)|$($_.BytesSentPersec)" })
+
+        foreach ($s in $perf) {
+            # 先按连接名（NetConnectionID）匹配；匹配不上再退到设备名（Win32_NetworkAdapter.Name）。
+            # perf 实例名用的是哪一种取决于机器/驱动，两种都试才稳。
+            $hit = $null
+            if ($byConnId.ContainsKey($s.Name)) {
+                $hit = $byConnId[$s.Name]
+            } else {
+                $hit = $adapters | Where-Object { $_.Name -eq $s.Name } | Select-Object -First 1
+                if ($hit) { $diag.namesDiffer = $true }
+            }
+            if ($hit) {
+                $key = $hit.NetConnectionID
+                $counters[$key] = @{
+                    recv = [double]$s.BytesReceivedPersec
+                    sent = [double]$s.BytesSentPersec
+                }
+                $diag.matched += "$($s.Name) -> $key"
+            }
+        }
+    } catch {
+        $diag.error = $_.Exception.Message
+    }
+    return @($counters, $diag)
+}
+
+function Get-NicRate {
+    # 两次计数器快照 → @{ downKBs; upKBs }。第一次（无基线）返回两个 $null。
+    param($Prev, $PrevTime, $Cur, $Now)
+    # 必须判 .Count，不能用 -not $Cur：空哈希表在布尔上下文里是 True，
+    # -not @{} 得 False —— 守卫拦不住空表，会照样算出 0 而不是 null
+    # （「有读数但恒为 0.0」就是这么来的）。
+    if (-not $Prev -or -not $PrevTime -or -not $Cur -or $Cur.Count -eq 0) {
+        return @{ downKBs = $null; upKBs = $null }
+    }
+    $dt = ($Now - $PrevTime).TotalSeconds
+    if ($dt -le 0) { return @{ downKBs = $null; upKBs = $null } }
+    $d = 0.0; $u = 0.0
+    foreach ($k in $Cur.Keys) {
+        if ($Prev.ContainsKey($k)) {
+            # BytesReceivedPersec/BytesSentPersec 是 32 位累计计数器，
+            # 高速链路上会回绕（4GB）—— 差分为负说明回绕了，加回 2^32
+            $dr = $Cur[$k].recv - $Prev[$k].recv
+            if ($dr -lt 0) { $dr += 4294967296 }
+            $ds = $Cur[$k].sent - $Prev[$k].sent
+            if ($ds -lt 0) { $ds += 4294967296 }
+            $d += $dr
+            $u += $ds
+        }
+    }
+    return @{ downKBs = [math]::Round($d / $dt / 1KB, 1); upKBs = [math]::Round($u / $dt / 1KB, 1) }
+}
+
 # ── 主循环 ──────────────────────────────────────────────────────────────────
 
 $prevBytes = $null
@@ -211,6 +356,44 @@ if ($Check) {
     Write-Host ("磁盘       : total=$($d.totalGB)G used=$($d.usedGB)G free=$($d.freeGB)G pct=$($d.pct)")
     Write-Host ("温度       : " + (Get-CpuTempC))
     Write-Host ("运行时长   : " + (Get-UptimeSeconds))
+
+    # 网卡现场：间隔 3 秒采两次，看计数器动没动、名字对没对上。
+    # 「网速恒为 0.0」就是靠这段区分的：物理网卡/perf 实例一个都没有、
+    # 两边名字对不上、或计数器本身不涨，是三种完全不同的病因。
+    Write-Host "---- 网卡 ----"
+    $s1 = Get-NicCounters
+    $c1 = $s1[0]; $g1 = $s1[1]
+    $t1 = Get-Date
+    Start-Sleep -Seconds 3
+    $s2 = Get-NicCounters
+    $c2 = $s2[0]; $g2 = $s2[1]
+    Write-Host ("物理网卡(已启用) : " + $(if ($g1.physical.Count) { $g1.physical -join ' ; ' } else { '(无)' }) + '   [连接名|设备名|GUID]')
+    Write-Host ("perf 实例        : " + $(if ($g1.perf.Count) { $g1.perf -join ' ; ' } else { '(无)' }) + '   [实例名|累计收|累计发]')
+    Write-Host ("匹配结果         : " + $(if ($g1.matched.Count) { $g1.matched -join ' ; ' } else { '(无)' }))
+    # 「为什么没匹配上」分三种病因说，别一律说成名字对不上：
+    #   没有启用的物理网卡 / perf 没有实例 / 两边都有但名字对不上
+    if ($g1.matched.Count -eq 0) {
+        if ($g1.error) { Write-Host "                   原因: $($g1.error)" }
+        elseif ($g1.physical.Count -eq 0) { Write-Host "                   原因: 没有已启用的物理网卡（或该查询在此平台不可用）" }
+        elseif ($g1.perf.Count -eq 0) { Write-Host "                   原因: perf 里没有任何网络接口实例" }
+        else { Write-Host "                   原因: 两边都有，但 perf 实例名与物理网卡的连接名/设备名都对不上 —— 把上面两行贴回 Mac 侧" }
+    }
+    if ($g1.namesDiffer) { Write-Host "                   注：perf 实例名用的是设备名而不是连接名（已自动回退匹配）" }
+    foreach ($k in $c2.Keys) {
+        $recv2 = [double]$c2[$k].recv
+        $sent2 = [double]$c2[$k].sent
+        $dr = ''; $ds = ''
+        if ($c1.ContainsKey($k)) {
+            $dr = "  3s 内收 +$([math]::Round($recv2 - [double]$c1[$k].recv)) 字节"
+            $ds = "  发 +$([math]::Round($sent2 - [double]$c1[$k].sent)) 字节"
+        }
+        Write-Host ("  $k : 收=$recv2 发=$sent2$dr$ds")
+    }
+    $rate = Get-NicRate -Prev $c1 -PrevTime $t1 -Cur $c2 -Now (Get-Date)
+    Write-Host ("实测速率         : 下行=$($rate.downKBs) KB/s  上行=$($rate.upKBs) KB/s")
+    if ($c2.Count -gt 0 -and $null -ne $rate.downKBs -and $rate.downKBs -eq 0 -and $rate.upKBs -eq 0) {
+        Write-Host "                   ↑ 有网卡且算出来了但为 0：若此刻 NUC9 明明在收发数据，说明该计数器在这台机器上不涨（把这段贴回 Mac 侧）"
+    }
     $payload = @{
         host = $env:COMPUTERNAME; cpu = (Get-CpuUsagePercent)
         memPct = $m.pct; memUsedGB = $m.usedGB; memTotalGB = $m.totalGB
@@ -239,50 +422,24 @@ while ($true) {
     $mem = Get-MemInfo
     $disk = Get-DiskInfo
 
-    # 网速：本次累计字节数 - 上次累计字节数，再除以时间差
-    # 性能：perf 原始数据只查一次，再按网卡名匹配（原来每张网卡查一次，N+1 次 CIM）
+    # 网速：本次累计字节数 - 上次累计字节数，再除以时间差（采集与差分都在函数里，
+    # 与 -Check 诊断模式共用同一段逻辑 —— 诊断报出来的就是主循环真正走的路径）
+    #
+    # 每轮必须重新置 $null：采集失败时（网卡断开 / CIM 报错）要让本轮「没有读数」，
+    # 否则会沿用上一轮的旧速率当新值推出去。
     $downKBs = $null
     $upKBs = $null
-    try {
-        $adapters = Get-CimInstance Win32_NetworkAdapter -Filter 'PhysicalAdapter=True AND NetEnabled=True'
-        if ($adapters) {
-            $names = @($adapters | ForEach-Object { $_.NetConnectionID })
-            $perf = Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface
-            $cur = @{}
-            foreach ($s in $perf) {
-                if ($names -contains $s.Name) {
-                    $cur[$s.Name] = @{
-                        recv = [double]$s.BytesReceivedPersec
-                        sent = [double]$s.BytesSentPersec
-                    }
-                }
-            }
-            if ($prevBytes -and $prevTime) {
-                $dt = ($now - $prevTime).TotalSeconds
-                if ($dt -gt 0) {
-                    $d = 0.0; $u = 0.0
-                    foreach ($k in $cur.Keys) {
-                        if ($prevBytes.ContainsKey($k)) {
-                            # BytesReceivedPersec/BytesSentPersec 是 32 位累计计数器，
-                            # 高速链路上会回绕（4GB）—— 差分为负说明回绕了，加回 2^32
-                            $dr = $cur[$k].recv - $prevBytes[$k].recv
-                            if ($dr -lt 0) { $dr += 4294967296 }
-                            $ds = $cur[$k].sent - $prevBytes[$k].sent
-                            if ($ds -lt 0) { $ds += 4294967296 }
-                            $d += $dr
-                            $u += $ds
-                        }
-                    }
-                    $downKBs = [math]::Round($d / $dt / 1KB, 1)
-                    $upKBs = [math]::Round($u / $dt / 1KB, 1)
-                }
-            }
-            $prevBytes = $cur
-            $prevTime = $now
-            # 基线落盘：脚本重启后网速不用等第二次采样
-            Save-NicState -State @{ ts = $now.ToOADate(); counters = $cur }
-        }
-    } catch { }
+    $r1 = Get-NicCounters
+    $cur = $r1[0]
+    if ($cur.Count -gt 0) {
+        $rate = Get-NicRate -Prev $prevBytes -PrevTime $prevTime -Cur $cur -Now $now
+        $downKBs = $rate.downKBs
+        $upKBs = $rate.upKBs
+        $prevBytes = $cur
+        $prevTime = $now
+        # 基线落盘：脚本重启后网速不用等第二次采样
+        Save-NicState -State @{ ts = $now.ToOADate(); counters = $cur }
+    }
 
     $payload = @{
         host       = $env:COMPUTERNAME

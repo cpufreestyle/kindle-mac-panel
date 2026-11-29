@@ -35,6 +35,19 @@ if (-not $InstallDir) {
 }
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
+# 面板服务必须在跑：安装器要从它下载采集脚本。不在跑就明确说，别让后面一堆断言莫名其妙地挂。
+$panel = "http://127.0.0.1:$Port"
+try {
+    $probe = Invoke-WebRequest -Uri "$panel/lan.txt" -UseBasicParsing -TimeoutSec 5
+} catch {
+    Write-Host "✗ 面板服务不可达（$panel）：$($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "  先启动：launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kindle.panel.plist" -ForegroundColor Yellow
+    exit 2
+}
+# 面板自报的局域网 IP —— 安装器自动发现时选的就是它（显式 -MacIp 时以参数为准）
+$MacLanIp = if ($MacIp) { $MacIp } else { $probe.Content.Trim() }
+if (-not $MacLanIp) { Write-Host "✗ 面板服务没有报出局域网 IP（/lan.txt 为空）" -ForegroundColor Red; exit 2 }
+
 $fails = @()
 function Assert($cond, $msg) {
     if ($cond) { Write-Host "  ✓ $msg" }
@@ -73,8 +86,19 @@ $env:LOCALAPPDATA = Join-Path $InstallDir 'localapp'
 New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force | Out-Null
 
 # ── 3. 跑真安装器 ──────────────────────────────────────────────────────────
-$installer = Join-Path $BASE 'install-win-metrics.ps1'
-if (-not (Test-Path $installer)) { Write-Host "✗ 找不到 $installer" -ForegroundColor Red; exit 1 }
+$installerSrc = Join-Path $BASE 'install-win-metrics.ps1'
+if (-not (Test-Path $installerSrc)) { Write-Host "✗ 找不到 $installerSrc" -ForegroundColor Red; exit 1 }
+
+# 按真用户路径跑：安装器单独待在一个「别的什么都没有」的目录里。
+# 直接跑仓库原件的话，$PSScriptRoot 就是仓库，采集脚本本来就在旁边，
+# 安装器会直接复制、从不进下载分支 —— 而下载分支恰恰是 NUC9 上唯一会走的那条。
+$stage = Join-Path $InstallDir 'stage'
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$installer = Join-Path $stage 'install-win-metrics.ps1'
+Copy-Item -LiteralPath $installerSrc -Destination $installer -Force
+if (Test-Path (Join-Path $stage 'win-metrics.ps1')) {
+    Write-Host "✗ 暂存目录里不该有采集脚本" -ForegroundColor Red; exit 1
+}
 
 # 安装器的 Say() 用 Write-Host —— 不进管道，捕获不到。临时覆盖 Write-Host
 # 把文本收集起来（覆盖期间只收集不打印，跑完立刻恢复 cmdlet）。
@@ -133,10 +157,29 @@ if ($global:REGISTERED) {
     Assert ($r.Action.Execute -match 'pwsh(\.exe)?$') "执行的是 pwsh（$($r.Action.Execute)）"
 }
 
-# 端口参数要真的进到 URL 里（曾经因为 $Port 未定义导致 URL 变成 host:/path，
-# 下载直接失败 —— 上面「采集脚本已安装」这条断言就已经覆盖了）
 Assert ($allText -match '采集脚本已(安装|就位)') "安装器自己报告采集脚本已落地"
-Assert ($allText -notmatch '下载失败') "下载没有失败"
+
+# 下载分支：必须真的「从 Mac 下载」才算过。
+# 以前这条只断言「没有下载失败」—— 而采集脚本本来就在仓库里、安装器直接复制、
+# 从不下载，那条断言永远是空的。真用户路径（NUC9 上只有安装器一个文件）
+# 恰恰是没被测到的那条。
+Assert ($allText -match '已从 Mac 下载采集脚本') "走了下载分支：从 Mac 拉到了采集脚本"
+Assert ($allText -notmatch '下载失败|改试 GitHub') "没退回 GitHub，也没有下载失败"
+# 探活命中的可能是主机名（dvpack.local）也可能是 IP，但括号里报的 Mac IP 一定是面板自报的那个
+Assert ($allText -match "Mac IP\s+$([regex]::Escape($MacLanIp))") `
+    "探活确认的是本机的面板服务（Mac IP $MacLanIp）"
+# 端口参数要真的进到 URL 里（曾经因为 $Port 未定义导致 URL 变成 host:/path，
+# 下载直接失败）—— 上面「已从 Mac 下载」这条断言能过，说明端口是对的
+
+# 下载到的东西必须是仓库里那份，不能是半截或别的文件
+$repoCollector = Join-Path $BASE 'win-metrics.ps1'
+if ((Test-Path $collector) -and (Test-Path $repoCollector)) {
+    $a = (Get-FileHash -LiteralPath $collector -Algorithm SHA256).Hash
+    $b = (Get-FileHash -LiteralPath $repoCollector -Algorithm SHA256).Hash
+    Assert ($a -eq $b) "下载到的采集脚本与仓库原件逐字节一致（SHA256 相同）"
+} else {
+    Assert $false "无法比对采集脚本（装好的或仓库原件缺失）"
+}
 
 Write-Host ""
 if ($fails.Count -eq 0) {

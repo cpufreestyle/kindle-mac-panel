@@ -6,9 +6,8 @@
     在 NUC9 的「管理员」PowerShell 中运行此脚本，即可把 NUC9 的
     CPU/内存/磁盘/网速指标推送到 Mac 上的 kindle-mac-panel 面板。
 
-    等价于运行：
-      iwr http://192.168.1.112:18866/win/install-win-metrics.ps1 -OutFile C:\iwm.ps1
-      powershell -ExecutionPolicy Bypass -File C:\iwm.ps1
+    脚本会自己找 Mac（缓存 → mDNS → 常见候选 → 同网段扫网），
+    所以 Mac 的 DHCP 地址漂移后也能直接跑，不需要手改 IP。
 
     前提：Mac 上 server.py 已在跑，且 NUC9 能访问 Mac 的 18866 端口（已实测可达）。
 
@@ -18,10 +17,79 @@
 
 $ErrorActionPreference = 'Stop'
 
-$MacIp   = '192.168.1.112'
 $MacPort = 18866
-$InstallerUrl = "http://${MacIp}:${MacPort}/win/install-win-metrics.ps1"
 $LocalInstaller = 'C:\iwm.ps1'
+
+function Resolve-MacIp {
+    # Mac 的 en0 是 DHCP，IP 会漂移。顺序：缓存 → mDNS → 常见候选 → 同网段扫网
+    $cf = "$env:LOCALAPPDATA\win-metrics\mac-ip.txt"
+    $cands = @()
+    try {
+        if (Test-Path $cf) {
+            $cached = Get-Content $cf | Select-Object -First 1
+            if ($cached) { $cands += $cached.Trim() }
+        }
+    } catch { }
+    $cands += @('dvpack.local', 'macpanel.local', '192.168.1.112', '192.168.15.201')
+    foreach ($c in $cands) {
+        if (-not $c) { continue }
+        try {
+            $r = Invoke-WebRequest -Uri "http://${c}:${MacPort}/lan.txt" -UseBasicParsing -TimeoutSec 2
+            if ($r.StatusCode -eq 200 -and $r.Content) {
+                $real = (($r.Content -split "`n")[0]).Trim()
+                if ($real -match '^\d+\.\d+\.\d+\.\d+$') { return $real }
+            }
+        } catch { }
+    }
+    # 兜底：扫同网段
+    $prefixes = New-Object System.Collections.Generic.List[string]
+    [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object {
+        if ($_.OperationalStatus -ne 'Up') { return }
+        $_.GetIPProperties().UnicastAddresses | ForEach-Object {
+            if ($_.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return }
+            $ip = $_.Address.IPAddressToString
+            if ($ip -match '^(127\.|169\.254\.|198\.18\.|198\.19\.)') { return }
+            $p = ($ip -split '\.')[0..2] -join '.'
+            if (-not $prefixes.Contains($p)) { $prefixes.Add($p) }
+        }
+    }
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromMilliseconds(900)
+    try {
+        foreach ($p in $prefixes) {
+            for ($start = 1; $start -le 254; $start += 64) {
+                $end = [Math]::Min($start + 63, 254)
+                $tasks = @{}
+                for ($i = $start; $i -le $end; $i++) {
+                    $ip = "$p.$i"
+                    try { $tasks[$ip] = $client.GetStringAsync("http://${ip}:${MacPort}/lan.txt") } catch { }
+                }
+                foreach ($ip in $tasks.Keys) {
+                    try {
+                        $r = $tasks[$ip].GetAwaiter().GetResult()
+                        if ($r -and $r.Trim()) { return $ip }
+                    } catch { }
+                }
+            }
+        }
+    } finally { $client.Dispose() }
+    return $null
+}
+
+$MacIp = Resolve-MacIp
+if (-not $MacIp) {
+    Write-Host "✗ 找不到 Mac 面板服务（已试缓存 / dvpack.local / 常见 IP / 同网段扫网）" -ForegroundColor Red
+    Write-Host "  确认 Mac 上 server.py 在跑，且 18866 端口可达" -ForegroundColor Yellow
+    exit 1
+}
+try {
+    $dir = Split-Path "$env:LOCALAPPDATA\win-metrics\mac-ip.txt" -Parent
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Set-Content -Path "$env:LOCALAPPDATA\win-metrics\mac-ip.txt" -Value $MacIp
+} catch { }
+
+$InstallerUrl = "http://${MacIp}:${MacPort}/win/install-win-metrics.ps1"
 
 Write-Host "==== NUC9 win-metrics 一键安装 ====" -ForegroundColor Cyan
 Write-Host "Mac 面板地址: http://${MacIp}:${MacPort}/panel.html" -ForegroundColor Gray
@@ -47,7 +115,7 @@ $code = $LASTEXITCODE
 Write-Host ""
 if ($code -eq 0) {
     Write-Host "[3/3] 安装完成 ✓" -ForegroundColor Green
-    Write-Host "    验证：在浏览器打开 http://${MacIp}:${MacPort}/panel.html，面板应出现 `WIN · NUC9 · 在线`" -ForegroundColor Gray
+    Write-Host "    验证：在浏览器打开 http://${MacIp}:${MacPort}/panel.html，面板应出现「WIN · NUC9 · 在线」" -ForegroundColor Gray
     Write-Host "    Mac 推送日志: /tmp/kindle-win.log（应有来自 .68 的记录）" -ForegroundColor Gray
     Write-Host "    本机任务信息: Get-ScheduledTask -TaskName win-metrics | Get-ScheduledTaskInfo" -ForegroundColor Gray
 } else {

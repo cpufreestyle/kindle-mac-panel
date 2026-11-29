@@ -8,7 +8,7 @@
 ## 架构
 
 ```
-NUC9 (Windows)                        Mac (192.168.1.112)
+NUC9 (Windows)                    Mac (192.168.x.x，DHCP 会漂移)
 ┌─────────────────────┐              ┌──────────────────────────────┐
 │ win-metrics.ps1     │  POST JSON   │ server.py                    │
 │ 每 5s 采集一次       │ ───────────▶ │ POST /api/push/win           │
@@ -39,6 +39,10 @@ NUC9 上已有 Jellyfin(8096) 和 dvpack(8899)，用 **PowerShell 7**（`pwsh`�
 ```powershell
 iwr http://192.168.1.112:18866/win/install-win-metrics.ps1 -OutFile C:\iwm.ps1; powershell -ExecutionPolicy Bypass -File C:\iwm.ps1
 ```
+
+> `192.168.1.112` 只是示例。Mac 的 en0 是 DHCP、地址会变：先在 Mac 上跑
+> `ipconfig getifaddr en0` 取当前 IP 再替换。安装器和采集脚本自身也有
+> mDNS + 缓存 + 同网段扫网兜底，装好后换 IP 不需要再手动改。
 
 这一行会：
 
@@ -201,6 +205,6 @@ Mac 上自检那一步会 exit 3 —— 没有 Win32 CIM 采不到数据，属�
 | 网速一直是 null | 第一次采样没有基线；第二次起才有值（脚本重启后会自动从 `%LOCALAPPDATA%\win-metrics\nic-state.json` 恢复基线） |
 | 温度读不到 | 正常，台式机普遍没有 ACPI 温度区 |
 | 曲线是空的 | 历史不足 2 点；或采集脚本没在跑 |
-| Mac 换网段后失联 | 脚本会自动重新发现（候选列表 + 缓存），推送失败时也会重新发现；仍不行就 `-MacIp` 指定 |
+| Mac 换网段后失联 | 脚本会自动重新发现：缓存 → mDNS（`dvpack.local` / `macpanel.local`）→ 常见候选 → 同网段扫网；推送失败时也会重新发现。仍不行就 `-MacIp` 指定当前 IP |
 
 Mac 侧看推送日志：`/tmp/kindle-win.log`（每条推送记来源 IP、host、各值；被拒记原因）。

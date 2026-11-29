@@ -39,20 +39,29 @@ def telnet(cmds, waits):
 
 
 data = open(LOCAL, 'rb').read()
+import hashlib
+local_sum = hashlib.sha256(data).hexdigest()
 b64 = base64.b64encode(data).decode('ascii')
 chunks = [b64[i:i + 650] for i in range(0, len(b64), 650)]
 cmds = ['rm -f /tmp/wd.b64']
 cmds += ["echo '%s' >> /tmp/wd.b64" % c for c in chunks]
 cmds += [
+    # 备份现网文件（可回滚），推到 .new 不直接覆盖
+    'cp -f ' + REMOTE + ' ' + REMOTE + '.bak 2>/dev/null; echo BAK_DONE',
     'base64 -d /tmp/wd.b64 > ' + REMOTE + '.new',
-    'wc -c ' + REMOTE + '.new; sh -n ' + REMOTE + '.new && echo DEV_SYNTAX_OK',
-    'mv ' + REMOTE + '.new ' + REMOTE + ' && wc -c ' + REMOTE + '; echo PUSHED',
+    # 语法 OK 且 SHA-256 一致才覆盖；任一失败保留 .new 供排查、现网不动
+    'echo NEW_SUM=$(sha256sum ' + REMOTE + '.new | cut -d" " -f1);'
+    ' if [ "$(sha256sum ' + REMOTE + '.new | cut -d" " -f1)" = "' + local_sum + '" ]'
+    ' && sh -n ' + REMOTE + '.new; then mv ' + REMOTE + '.new ' + REMOTE + '; echo PUSHED_OK;'
+    ' else echo CHECK_FAILED; fi',
 ]
-waits = [1.5] + [1.2] * len(chunks) + [3, 4, 4]
+waits = [1.5] + [1.2] * len(chunks) + [3, 3, 4]
 outs = telnet(cmds, waits)
 for o in outs[-3:]:
     for l in o.splitlines():
         t = l.strip()
-        if any(k in t for k in ('DEV_SYNTAX_OK', 'PUSHED', 'SYNTAX', 'watchdog.sh')):
+        if any(k in t for k in ('PUSHED_OK', 'CHECK_FAILED', 'NEW_SUM',
+                                 'BAK_DONE', 'SYNTAX')):
             print(t)
 print('LOCAL_BYTES', len(data))
+print('LOCAL_SHA256', local_sum)

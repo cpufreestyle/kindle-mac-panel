@@ -181,18 +181,54 @@ def _magpie_read():
     return None
 
 
-def mac_lan_ip():
-    """返回 en0 的局域网 IPv4，供 Kindle 在 USB 连接时自发现 Mac。"""
+def _lan_ips():
+    """返回本机所有可用的局域网 IPv4（en0 / usb0 等），排除回环与 VPN。"""
+    out = []
+    try:
+        for name, addrs in psutil.net_if_addrs().items():
+            if name.startswith(("lo", "utun", "awdl", "llw", "bridge", "gif", "stf")):
+                continue
+            for addr in addrs:
+                if addr.family != socket.AF_INET or not addr.address:
+                    continue
+                if addr.address.startswith(("127.", "169.254.", "198.18.", "198.19.")):
+                    continue
+                if addr.address not in out:
+                    out.append(addr.address)
+    except Exception:
+        pass
+    return out
+
+
+def _same_subnet(a, b):
+    """同一 /24 视为同网段（控制台只有 192.168.1.x 和 192.168.15.x 两种）。"""
+    try:
+        return a.rsplit(".", 1)[0] == b.rsplit(".", 1)[0]
+    except Exception:
+        return False
+
+
+def mac_lan_ip(client_ip=None):
+    """返回供客户端使用的本机 IP。
+
+    有 client_ip 时优先返回与对方同网段的接口地址（USB 来的给 usb0 的 IP，
+    Wi-Fi 来的给 en0 的 IP）；否则依次回退 en0、第一个局域网地址。
+    """
+    ips = _lan_ips()
+    if client_ip:
+        for ip in ips:
+            if _same_subnet(ip, client_ip):
+                return ip
     try:
         for name, addrs in psutil.net_if_addrs().items():
             if name != "en0":
                 continue
             for addr in addrs:
-                if addr.family == socket.AF_INET and addr.address and not addr.address.startswith("127."):
+                if addr.family == socket.AF_INET and addr.address in ips:
                     return addr.address
     except Exception:
         pass
-    return ""
+    return ips[0] if ips else ""
 
 _BARS = "▁▂▃▄▅▆▇█"
 
@@ -1803,7 +1839,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html, "text/html; charset=utf-8")
             return
         if p.startswith("/lan.txt"):
-            self._send(200, mac_lan_ip() + "\n", "text/plain; charset=utf-8")
+            self._send(200, mac_lan_ip(self.client_address[0]) + "\n",
+                       "text/plain; charset=utf-8")
             return
         if p.startswith("/win/"):
             # Windows 采集脚本下载（白名单，不做任意路径读，防路径穿越）

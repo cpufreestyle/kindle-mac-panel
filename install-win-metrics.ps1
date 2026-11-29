@@ -74,6 +74,8 @@ if (-not (Test-Path $src)) {
             if ($cached) { $cands += $cached.Trim() }
         }
     } catch { }
+    # mDNS 主机名优先（Mac 的 Bonjour 名，IP 漂移也照样解析）
+    $cands += @('dvpack.local', 'macpanel.local')
     $cands += @('192.168.1.112', '192.168.15.201')
 
     foreach ($c in ($cands | Select-Object -Unique)) {
@@ -93,6 +95,55 @@ if (-not (Test-Path $src)) {
             break
         } catch { }
     }
+    # 候选全失效：扫同网段，谁返回 /lan.txt 谁就是 Mac
+    if (-not (Test-Path $src)) {
+        Say "候选地址都没命中，扫同网段…" 'Yellow'
+        try {
+            $prefixes = New-Object System.Collections.Generic.List[string]
+            [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object {
+                if ($_.OperationalStatus -ne 'Up') { return }
+                $_.GetIPProperties().UnicastAddresses | ForEach-Object {
+                    if ($_.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return }
+                    $ip = $_.Address.IPAddressToString
+                    if ($ip -match '^(127\.|169\.254\.|198\.18\.|198\.19\.)') { return }
+                    $p = ($ip -split '\.')[0..2] -join '.'
+                    if (-not $prefixes.Contains($p)) { $prefixes.Add($p) }
+                }
+            }
+            $handler = New-Object System.Net.Http.HttpClientHandler
+            $client = New-Object System.Net.Http.HttpClient($handler)
+            $client.Timeout = [TimeSpan]::FromMilliseconds(900)
+            try {
+                foreach ($p in $prefixes) {
+                    for ($start = 1; $start -le 254; $start += 64) {
+                        $end = [Math]::Min($start + 63, 254)
+                        $tasks = @{}
+                        for ($i = $start; $i -le $end; $i++) {
+                            $ip = "$p.$i"
+                            try { $tasks[$ip] = $client.GetStringAsync("http://${ip}:${Port}/lan.txt") } catch { }
+                        }
+                        foreach ($ip in $tasks.Keys) {
+                            try {
+                                $r = $tasks[$ip].GetAwaiter().GetResult()
+                                if ($r -and $r.Trim()) {
+                                    $tried += $ip
+                                    try {
+                                        Invoke-WebRequest -Uri "http://${ip}:${Port}/win/win-metrics.ps1" `
+                                            -OutFile $src -UseBasicParsing -TimeoutSec 8
+                                        $MacIp = ($r -split "`n")[0].Trim()
+                                        Say "✓ 扫网命中 Mac: $ip (Mac IP $MacIp)" 'Green'
+                                    } catch { }
+                                }
+                            } catch { }
+                        }
+                        if (Test-Path $src) { break }
+                    }
+                    if (Test-Path $src) { break }
+                }
+            } finally { $client.Dispose() }
+        } catch { }
+    }
+
     if (-not (Test-Path $src)) {
         Say "从 Mac 下载失败（试过: $($tried -join ', ')），改试 GitHub raw…" 'Yellow'
         try {

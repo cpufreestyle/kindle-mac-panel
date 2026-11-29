@@ -41,6 +41,12 @@ try {
     $probe = Invoke-WebRequest -Uri "$panel/lan.txt" -UseBasicParsing -TimeoutSec 5
 } catch {
     Write-Host "✗ 面板服务不可达（$panel）：$($_.Exception.Message)" -ForegroundColor Red
+    # 这条演练依赖两件事: 面板服务在跑 + 有 macOS 的 `id -u`。缺任何一件都
+    # 不是脚本坏了, 而是前提不成立 —— 退出码 3 = "skip", 与 1(断言失败) 区分开。
+    if ($IsWindows -or -not (Get-Command id -ErrorAction SilentlyContinue)) {
+        Write-Host "  本机不是 macOS（或没有 id 命令）, 这条演练的前提不成立：SKIP" -ForegroundColor Yellow
+        exit 3
+    }
     Write-Host "  先启动：launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kindle.panel.plist" -ForegroundColor Yellow
     exit 2
 }

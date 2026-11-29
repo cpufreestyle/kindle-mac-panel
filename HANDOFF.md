@@ -1,9 +1,9 @@
-# HANDOFF v7 (2026-11-29 22:00) — NUC9 网速恒为零已修（根因+回归锁定）+ fetchloop v13 已上机
+# HANDOFF v8 (2026-11-29 22:4x) — 采集脚本自更新（默认关）+ 安装链路完整性校验
 
 ## 一句话结论
 
-**「运维值班台」全线在跑：NUC9 持续上报（15369+ 条）、Kindle 已拉到 v13 新面板（class="k" + 标题在）。
-本轮查明并修复了 NUC9 网速恒为 0.0 的根因（网卡名对不上 + 空哈希表为真的 PS 陷阱，修复已验证但 NUC9 还在跑旧版采集脚本），fetchloop v13 已推上 Kindle 设备并生效。所有改动已提交推送 GitHub（待本轮收尾提交）。**
+**「运维值班台」全线在跑：NUC9 持续上报（15800+ 条）、Kindle 跑 v13 并拉到新面板、Mac 侧全部就绪。
+本轮给采集脚本加了自更新机制（-AutoUpdate，默认关闭）并修复了 NUC9 专用安装器的参数拆分 bug —— 从此以后修复采集脚本不再需要人工到 NUC9 上操作，但【这一次】仍需人工重装（旧脚本没有自更新能力，永远不会自己拉新版）。**
 
 ---
 
@@ -400,17 +400,55 @@ Copy-Item 同文件、`$IsWindows` 在 5.1 上是 `$null`），网卡测试锁�
 
 ### 9.3 待办（按优先级）
 
-1. ~~提交并推送改动~~ ✅ 本轮已含在收尾提交（连同网速修复、演练加强、v13 部署工具加固）。
+1. ~~提交并推送改动~~ ✅
 2. ~~Kindle 上线后推 fetchloop v13~~ ✅ 已上机生效（见 9.0.1）。
-3. **NUC9 上重装采集脚本以应用网速修复**（唯一剩余的用户动作）：
+3. **NUC9 上最后一次人工重装采集脚本**（旧脚本没有自更新能力，这次必须人工；
+   之后开了 `-AutoUpdate` 的版本会自己拉新版，不再需要人工）：
+
    ```powershell
-   iwr http://<Mac-IP>:18866/win/win-metrics.ps1 -OutFile C:\win-metrics.ps1
+   # 一行（推荐，NUC9 专用入口会自己找 Mac、校验内容再装）：
+   iwr http://192.168.1.104:18866/win/nuc9-install-win-metrics.ps1 -OutFile C:\nuc9i.ps1; powershell -ExecutionPolicy Bypass -File C:\nuc9i.ps1
+
+   # 或只更新采集脚本（保留现有计划任务，但任务参数里没有 -AutoUpdate，
+   # 想要以后自动更新就用上面那个入口重装）：
+   iwr http://192.168.1.104:18866/win/win-metrics.ps1 -OutFile C:\win-metrics.ps1
+   Stop-ScheduledTask -TaskName win-metrics; Start-ScheduledTask -TaskName win-metrics
    ```
-   下载的已是修复版（含设备名回退匹配 + 空表守卫 + `-Check` 网卡现场）。
-   装完先看面板 WIN 卡网速是否非零；仍为零就跑
-   `pwsh -NoProfile -File C:\win-metrics.ps1 -Check`，把「---- 网卡 ----」那几行贴回来
-   —— 现场会直接指出是哪种病因。
+
+   验证：面板 WIN 卡网速非零。仍为零就跑
+   `pwsh -NoProfile -File C:\win-metrics.ps1 -Check`，把「---- 网卡 ----」几行贴回 ——
+   现场会指出是哪种病因（没有物理网卡 / perf 无实例 / 名字对不上）。
 4. 路由器给 Mac en0 做 DHCP 静态绑定 —— 代码兜底保留，但这是治本。
+
+### 9.3.1 自更新机制（本轮新增，默认关闭）
+
+设计要点（每条对应一个真实风险）：
+
+| 风险 | 对策 |
+|---|---|
+| 下发内容可能是半截/错误页/被改坏 | `Test-ScriptText`：非空、≥2000 字符、有 param+主循环、5 个关键函数齐全、解析器零语法错，全过才覆盖 |
+| 覆盖正在运行的脚本撞文件锁/写半截 | 写同目录临时文件 → 旧版留 `.bak` → 同卷原子改名 |
+| 5.1 用错代码页读 BOM 文件 | 写入强制 UTF-8 无 BOM |
+| 「Mac 能让 Windows 执行任意脚本」的后门 | 默认关闭；要计划任务参数显式带 `-AutoUpdate` 才开 |
+| 覆盖后当前进程仍跑旧代码 | 替换后 `exit 7`（计划任务 RestartOnFailure **只在任务失败时重启**，exit 0 不会被拉起 —— 官方文档原文核实过），1 分钟内由计划任务拉起新版 |
+| RestartCount 耗尽 | schema 里 Count 是 unsignedByte（上限 255），设 255；自更新是低频事件，每次失败拉起后计数复位 |
+
+安全链：`/lan.txt` 和 `/win/` 都无需认证，**同网段任何设备都能应答** ——
+所以三处下载（候选地址/扫网/GitHub raw）全部改为「下载到临时文件 → 内容校验 →
+通过才落位」，NUC9 专用入口对下载到的安装器本身也做同样校验。
+这防的是「冒充 Mac 下发坏内容」，防不了「Mac 本身被攻破」—— 后者靠面板服务只监听
+局域网 + `/win/` 白名单收敛。
+
+回归：`test-selfupdate.ps1` 19 项（9 种坏内容全拒 + 落盘闸门全覆盖）；
+`test-install-sim.ps1` 24 项（含 RestartCount/RestartInterval 存在性）。
+全套 26+24+19=69 项，Mac 上 `~/.local/pwsh/pwsh -NoProfile -File <脚本>` 可跑。
+
+### 9.3.2 NUC9 专用安装器的参数拆分 bug（本轮实测证实后修复）
+
+原代码 `& pwsh @($arg -split ' ', 2)` 把 `"-NoProfile -ExecutionPolicy Bypass -File `"C:\iwm.ps1`""`
+拆成 2 段。探针脚本实测：拆出 `<-ExecutionPolicy Bypass -File "C>` 和 `<\iwm.ps1">` ——
+安装器根本起不来。已改为逐参数数组传递。同时补上：下载安装器后先校验再执行、
+强制要求 pwsh。
 
 ---
 

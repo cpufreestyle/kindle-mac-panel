@@ -450,6 +450,39 @@ Copy-Item 同文件、`$IsWindows` 在 5.1 上是 `$null`），网卡测试锁�
 安装器根本起不来。已改为逐参数数组传递。同时补上：下载安装器后先校验再执行、
 强制要求 pwsh。
 
+### 9.4 USB 网络在新环境不可用 —— T8142 空 RNDIS 兼容问题（2026-12-01/07 排查）
+
+**症状**：换了网络环境后（Mac IP 漂到 172.16.20.x），Kindle 插 USB：设备能枚举
+（`RNDIS/Ethernet Gadget`、bDeviceClass=2、idVendor=1317），但 **Mac 侧 en10 永远
+`media: autoselect (none)`、无 RUNNING**，ping/telnet/adb 全不通。
+
+**排查全记录（关键证据链）**：
+- USB 总线在枚举后 `IOUSBHostInterface` 计数 = 0 —— RNDIS 设备节点是**空壳**，
+  没有任何 USB Interface 子节点，macOS 驱动无从绑定（ioreg 实测三次，含 eject 重枚举后）
+- **Kindle 端完全正常**：U 盘模式下读 `/mnt/us/usbnet/usbnet.log`，payload-on v3
+  今天 10:02 跑过且成功（usb0 出现、IP 配好、telnetd :23 监听、`USBNET-ON-DONE`）；
+  watchdog.log 显示 cron/watchdog 活着且每次重建"成功"
+- 越狱完好（U 盘里 alpine/kterm/koreader/kmc/mesquito 全在）、磁盘 24% 不满、
+  ENABLED 标志在位
+- 强制重启 Kindle、eject U 盘触发重枚举、拔插多次 —— 空壳依旧
+
+**结论**：**这台 Mac 的 T8142 USB 控制器对 Kindle 老内核（4.1.15）RNDIS gadget
+的兼容性缺陷**（interface 描述符解析失败），与 Kindle 端任何服务无关。
+上周在另一个环境（另一个 USB 口）枚举成功过一次（en10 有 UP+RUNNING+100baseTX
+的历史记录），说明与时序/端口有关，但当前环境无法复现成功。
+
+**当前环境的替代通道**：
+- **U 盘模式可用且很有价值**：能读写 `/mnt/us/usbnet/` 下全部脚本/标志/日志
+  （本次靠它确认了 ENABLED 在位、越狱完好、设备端日志正常）
+- NUC9 → Mac 的 WiFi 推送链路不受影响，面板 WIN 卡持续有数据
+
+**待回老环境（家）恢复**：那里有验证过的 USB 口，插上跑 `usb-connect.sh` 即可。
+长期选项：给 Mac 装 hoRNDIS 第三方 kext（要降 SIP，代价自酌）。
+
+**usb-connect.sh 本次修的缺陷**：B2 启发式（选"无 IPv4 的接口"）在 en1-en6 这些
+内置无 IP 口上会选错（实测选了 inactive 的 en1），改为逐个试配 + ping Kindle
+验证、失败撤销。
+
 ---
 
 ## 10. 相关记忆
